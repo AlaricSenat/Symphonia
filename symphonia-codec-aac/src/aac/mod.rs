@@ -127,6 +127,7 @@ pub struct AacDecoder {
     layout: ElementLayout,
     /// Decoder state of each element, in bitstream order.
     elements: Vec<cpe::ChannelPair>,
+    lcg: Lcg,
     dsp: dsp::Dsp,
     sbinfo: GASubbandInfo,
     params: AudioCodecParameters,
@@ -204,6 +205,7 @@ impl AacDecoder {
             num_channels,
             layout,
             elements,
+            lcg: Lcg::new(0x1f2e3d4c), // Use the same seed as ffmpeg for symphonia-check.
             dsp: dsp::Dsp::new(),
             sbinfo,
             params,
@@ -240,7 +242,7 @@ impl AacDecoder {
                     // ID_SCE
                     let _tag = bs.read_bits_leq32(4)?;
                     self.check_element(cur_elem, cur_ch, false)?;
-                    self.elements[cur_elem].decode_ga_sce(bs, self.asc.object_type)?;
+                    self.elements[cur_elem].decode_ga_sce(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 1;
                 }
@@ -248,7 +250,7 @@ impl AacDecoder {
                     // ID_CPE
                     let _tag = bs.read_bits_leq32(4)?;
                     self.check_element(cur_elem, cur_ch, true)?;
-                    self.elements[cur_elem].decode_ga_cpe(bs, self.asc.object_type)?;
+                    self.elements[cur_elem].decode_ga_cpe(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 2;
                 }
@@ -260,7 +262,7 @@ impl AacDecoder {
                     // ID_LFE
                     let _tag = bs.read_bits_leq32(4)?;
                     self.check_element(cur_elem, cur_ch, false)?;
-                    self.elements[cur_elem].decode_ga_sce(bs, self.asc.object_type)?;
+                    self.elements[cur_elem].decode_ga_sce(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 1;
                 }
