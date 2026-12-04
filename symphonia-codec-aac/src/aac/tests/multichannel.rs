@@ -5,11 +5,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::super::*;
-
-use symphonia_core::audio::{Audio, Channels, Position};
-use symphonia_core::errors::Error;
+use symphonia_core::audio::{Audio, Channels, Position, layouts};
+use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+use symphonia_core::errors::{Error, Result};
+use symphonia_core::packet::PacketRef;
 use symphonia_core::units::{Duration, Timestamp};
+
+use crate::aac::common::ONLY_LONG_SEQUENCE;
+use crate::aac::{AacDecoder, ElementWidth};
 
 const ID_SCE: u32 = 0;
 const ID_CPE: u32 = 1;
@@ -23,12 +27,19 @@ const MS_MASK_NONE: u32 = 0;
 const MS_MASK_PER_BAND: u32 = 1;
 const MS_MASK_ALL: u32 = 2;
 
+/// Whether the two channels of a channel_pair_element() share one ics_info() (`common_window`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Separate,
+    Common,
+}
+
 struct ElementSpec {
     id: u32,
     speakers: &'static [Position],
 }
 
-// Syntactic elements and their speakers, in bitstream order (ISO/IEC 14496-3:2001, Table 1.11).
+/// Syntactic elements and their speakers, in bitstream order (ISO/IEC 14496-3:2001, Table 1.11).
 fn elements(config: u32) -> &'static [ElementSpec] {
     match config {
         1 => &[ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_CENTER] }],
@@ -78,19 +89,14 @@ fn lc_asc(config: u32) -> BitWriter {
     asc
 }
 
-fn put_element(
-    w: &mut BitWriter,
-    elem: &ElementSpec,
-    tag: u32,
-    active: Position,
-    common_window: bool,
-) {
+fn put_element(w: &mut BitWriter, elem: &ElementSpec, tag: u32, active: Position, window: Window) {
     w.put(elem.id, 3);
     w.put(tag, 4);
-    let use_common_window = elem.id == ID_CPE && common_window;
+    // Only a channel_pair_element() can have a common window.
+    let window = if elem.id == ID_CPE { window } else { Window::Separate };
     if elem.id == ID_CPE {
-        w.put_bool(use_common_window);
-        if use_common_window {
+        w.put_bool(window == Window::Common);
+        if window == Window::Common {
             put_ics_info(w, 8);
             // Bands coded by PNS are never M/S decoded; ms_used correlates their noise instead
             // if both channels are noise (4.6.13.3).
@@ -98,7 +104,7 @@ fn put_element(
         }
     }
     for &speaker in elem.speakers {
-        put_ics(w, GLOBAL_GAIN, active.contains(speaker), use_common_window);
+        put_ics(w, GLOBAL_GAIN, active.contains(speaker), window);
     }
 }
 
@@ -111,14 +117,21 @@ fn verify_lc_speaker_mapping() {
             for mut dec in [asc_decoder, new_decoder(channels).unwrap()] {
                 let mut w = BitWriter::default();
                 for (tag, elem) in elements(config).iter().enumerate() {
-                    put_element(&mut w, elem, tag as u32, active, false);
+                    put_element(&mut w, elem, tag as u32, active, Window::Separate);
                 }
                 decode(&mut dec, &finish(w)).unwrap();
 
                 for &speaker in elements(config).iter().flat_map(|elem| elem.speakers) {
                     let samples = dec.buf.plane_by_position(speaker).unwrap();
-                    assert_eq!(samples.len(), 1024);
-                    assert!(samples.iter().all(|sample| sample.is_finite()));
+                    assert_eq!(
+                        samples.len(),
+                        1024,
+                        "config={config}, active={active:?}, speaker={speaker:?}"
+                    );
+                    assert!(
+                        samples.iter().all(|sample| sample.is_finite()),
+                        "config={config}, active={active:?}, speaker={speaker:?}: not finite"
+                    );
                     assert_eq!(
                         energy(samples) > 0.0,
                         speaker == active,
@@ -142,7 +155,7 @@ fn verify_multichannel_common_window_cpe() {
             let mut dec = new_decoder_asc(lc_asc(config)).unwrap();
             let mut w = BitWriter::default();
             for (tag, elem) in elements(config).iter().enumerate() {
-                put_element(&mut w, elem, tag as u32, active, true);
+                put_element(&mut w, elem, tag as u32, active, Window::Common);
             }
             decode(&mut dec, &finish(w)).unwrap();
 
@@ -167,7 +180,7 @@ fn verify_multichannel_common_window_cpe() {
         let all_active = all_speakers.iter().copied().fold(Position::empty(), |acc, p| acc | p);
         let mut w = BitWriter::default();
         for (tag, elem) in elements(config).iter().enumerate() {
-            put_element(&mut w, elem, tag as u32, all_active, true);
+            put_element(&mut w, elem, tag as u32, all_active, Window::Common);
         }
         decode(&mut dec, &finish(w)).unwrap();
 
@@ -209,7 +222,7 @@ fn verify_multichannel_pns_uncorrelated() {
 
         let mut w = BitWriter::default();
         for (tag, elem) in elements(config).iter().enumerate() {
-            put_element(&mut w, elem, tag as u32, active, false);
+            put_element(&mut w, elem, tag as u32, active, Window::Separate);
         }
         decode(&mut dec, &finish(w)).unwrap();
 
@@ -307,10 +320,10 @@ fn verify_incomplete_frames_rejected() {
     // Prime the output buffer with a valid 5.1 frame so unwritten planes would hold stale audio.
     let mut full = BitWriter::default();
     for (tag, elem) in elements(6).iter().enumerate() {
-        put_element(&mut full, elem, tag as u32, Position::LFE1, false);
+        put_element(&mut full, elem, tag as u32, Position::LFE1, Window::Separate);
     }
-    let full_pkt = finish(full);
-    decode(&mut dec, &full_pkt).unwrap();
+    let full_packet = finish(full);
+    decode(&mut dec, &full_packet).unwrap();
 
     // Empty packet.
     assert!(matches!(decode(&mut dec, &[]), Err(Error::DecodeError(_))));
@@ -324,13 +337,13 @@ fn verify_incomplete_frames_rejected() {
     // Partial packet containing only the first SCE element (1 of 6 channels).
     let mut partial = BitWriter::default();
     let fc = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_CENTER] };
-    put_element(&mut partial, &fc, 0, Position::FRONT_CENTER, false);
-    let partial_pkt = finish(partial);
-    assert!(matches!(decode(&mut dec, &partial_pkt), Err(Error::DecodeError(_))));
+    put_element(&mut partial, &fc, 0, Position::FRONT_CENTER, Window::Separate);
+    let partial_packet = finish(partial);
+    assert!(matches!(decode(&mut dec, &partial_packet), Err(Error::DecodeError(_))));
     assert_eq!(dec.buf.frames(), 0);
 
     // Subsequent valid 5.1 frames still decode cleanly.
-    decode(&mut dec, &full_pkt).unwrap();
+    decode(&mut dec, &full_packet).unwrap();
     assert_eq!(dec.buf.frames(), 1024);
 }
 
@@ -338,19 +351,38 @@ fn verify_incomplete_frames_rejected() {
 fn verify_invalid_channel_pairs() {
     let mut dec = new_decoder_asc(lc_asc(6)).unwrap();
     assert_eq!(dec.elements.len(), 4);
-    // A pair cannot span the center and front-left speakers, substitute an SCE at a CPE slot,
-    // start at the final channel, exceed the channel count, or exceed the fixed pair count.
-    assert!(matches!(dec.check_element(0, 0, true), Err(Error::DecodeError(_))));
-    assert!(matches!(dec.check_element(1, 1, false), Err(Error::DecodeError(_))));
-    assert!(matches!(dec.check_element(0, 5, true), Err(Error::DecodeError(_))));
-    assert!(matches!(dec.check_element(0, 6, false), Err(Error::DecodeError(_))));
-    assert!(matches!(dec.check_element(4, 0, false), Err(Error::DecodeError(_))));
-    assert_eq!(dec.elements.len(), 4);
+    assert!(
+        matches!(dec.check_element(0, 0, ElementWidth::Pair), Err(Error::DecodeError(_))),
+        "a pair cannot take the place of the center SCE"
+    );
+    assert!(
+        matches!(dec.check_element(1, 1, ElementWidth::Single), Err(Error::DecodeError(_))),
+        "an SCE cannot take the place of a CPE"
+    );
+    assert!(
+        matches!(dec.check_element(0, 5, ElementWidth::Pair), Err(Error::DecodeError(_))),
+        "a pair cannot start at the final channel"
+    );
+    assert!(
+        matches!(dec.check_element(0, 6, ElementWidth::Single), Err(Error::DecodeError(_))),
+        "an element cannot start past the final channel"
+    );
+    assert!(
+        matches!(dec.check_element(4, 0, ElementWidth::Single), Err(Error::DecodeError(_))),
+        "a fixed layout cannot gain an element"
+    );
+    assert_eq!(dec.elements.len(), 4, "rejected elements must not be added");
 
     let mut stereo = new_decoder_asc(lc_asc(2)).unwrap();
-    assert!(matches!(stereo.check_element(0, 1, true), Err(Error::DecodeError(_))));
-    assert!(matches!(stereo.check_element(0, 2, false), Err(Error::DecodeError(_))));
-    assert!(stereo.elements.is_empty());
+    assert!(
+        matches!(stereo.check_element(0, 1, ElementWidth::Pair), Err(Error::DecodeError(_))),
+        "a pair cannot start at the final channel"
+    );
+    assert!(
+        matches!(stereo.check_element(0, 2, ElementWidth::Single), Err(Error::DecodeError(_))),
+        "an element cannot start past the final channel"
+    );
+    assert!(stereo.elements.is_empty(), "rejected elements must not be learned");
 }
 
 #[test]
@@ -360,7 +392,7 @@ fn verify_wrong_element_types_rejected() {
     let mut w = BitWriter::default();
     let sce = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_CENTER] };
     for tag in 0..6 {
-        put_element(&mut w, &sce, tag, Position::empty(), false);
+        put_element(&mut w, &sce, tag, Position::empty(), Window::Separate);
     }
     assert!(matches!(decode(&mut dec, &finish(w)), Err(Error::DecodeError(_))));
 }
@@ -374,12 +406,12 @@ fn verify_corrupt_initial_packet_does_not_poison_decoder() {
 
     let mut valid51 = BitWriter::default();
     for (tag, elem) in elements(6).iter().enumerate() {
-        put_element(&mut valid51, elem, tag as u32, Position::FRONT_LEFT, false);
+        put_element(&mut valid51, elem, tag as u32, Position::FRONT_LEFT, Window::Separate);
     }
-    let valid51_pkt = finish(valid51);
-    decode(&mut dec51, &valid51_pkt).unwrap();
+    let valid51_packet = finish(valid51);
+    decode(&mut dec51, &valid51_packet).unwrap();
     dec51.reset();
-    decode(&mut dec51, &valid51_pkt).unwrap();
+    decode(&mut dec51, &valid51_packet).unwrap();
 
     // 2-channel: an all-zero packet starts pushing an SCE before hitting EOF; pairs must roll
     // back so a subsequent stereo CPE packet succeeds, and reset() allows switching between
@@ -391,15 +423,15 @@ fn verify_corrupt_initial_packet_does_not_poison_decoder() {
     let mut stereo = BitWriter::default();
     let stereo_cpe =
         ElementSpec { id: ID_CPE, speakers: &[Position::FRONT_LEFT, Position::FRONT_RIGHT] };
-    put_element(&mut stereo, &stereo_cpe, 0, Position::FRONT_LEFT, false);
+    put_element(&mut stereo, &stereo_cpe, 0, Position::FRONT_LEFT, Window::Separate);
     decode(&mut dec2, &finish(stereo)).unwrap();
 
     dec2.reset();
     let mut dual_mono = BitWriter::default();
     let left_sce = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_LEFT] };
     let right_sce = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_RIGHT] };
-    put_element(&mut dual_mono, &left_sce, 0, Position::FRONT_LEFT, false);
-    put_element(&mut dual_mono, &right_sce, 1, Position::FRONT_RIGHT, false);
+    put_element(&mut dual_mono, &left_sce, 0, Position::FRONT_LEFT, Window::Separate);
+    put_element(&mut dual_mono, &right_sce, 1, Position::FRONT_RIGHT, Window::Separate);
     decode(&mut dec2, &finish(dual_mono)).unwrap();
 }
 
@@ -440,15 +472,15 @@ fn put_ics_info(w: &mut BitWriter, max_sfb: u32) {
     w.put_bool(false); // predictor_data_present
 }
 
-/// Write an individual_channel_stream() (Table 4.6) with a single long window.
+/// Write an individual_channel_stream() (Table 4.44) with a single long window.
 ///
-/// If `noise` is false, the channel is silent (`max_sfb = 0`, or a `ZERO_HCB` section when
-/// `common_window` is true). Otherwise, the first 8 scalefactor bands are coded by perceptual
-/// noise substitution (4.6.13), such that the channel carries a low frequency noise signal whose
+/// If `noise` is false, the channel is silent (`max_sfb = 0`, or a `ZERO_HCB` section with a
+/// common window). Otherwise, the first 8 scalefactor bands are coded by perceptual noise
+/// substitution (4.6.13), such that the channel carries a low frequency noise signal whose
 /// energy follows `global_gain`.
-fn put_ics(w: &mut BitWriter, global_gain: u32, noise: bool, common_window: bool) {
+fn put_ics(w: &mut BitWriter, global_gain: u32, noise: bool, window: Window) {
     w.put(global_gain, 8);
-    if !common_window {
+    if window == Window::Separate {
         put_ics_info(w, if noise { 8 } else { 0 });
     }
     if noise {
@@ -462,7 +494,7 @@ fn put_ics(w: &mut BitWriter, global_gain: u32, noise: bool, common_window: bool
             w.put(0, 1);
         }
     }
-    else if common_window {
+    else if window == Window::Common {
         // section_data(): one section of 8 bands coded with ZERO_HCB.
         w.put(0, 4);
         w.put(8, 5);
@@ -493,8 +525,8 @@ fn put_noise_cpe(
         w.put_bool(used);
     }
     for global_gain in global_gains {
-        let (noise, common_window) = (true, true);
-        put_ics(w, global_gain, noise, common_window);
+        let noise = true;
+        put_ics(w, global_gain, noise, Window::Common);
     }
 }
 

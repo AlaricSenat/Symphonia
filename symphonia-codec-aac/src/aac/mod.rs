@@ -59,8 +59,11 @@ impl Element {
                 cpe::ChannelPair::new(false, plane(pos), sbinfo)
             }
             Element::Cpe(left, right) => {
-                // A channel pair synthesizes its right channel into plane `left + 1`.
-                debug_assert_eq!(plane(right), plane(left) + 1);
+                debug_assert_eq!(
+                    plane(right),
+                    plane(left) + 1,
+                    "a channel pair synthesizes its right channel into plane `left + 1`"
+                );
                 cpe::ChannelPair::new(true, plane(left), sbinfo)
             }
         }
@@ -68,7 +71,7 @@ impl Element {
 }
 
 /// Returns the element sequence of a predefined AAC channel layout, in bitstream order
-/// (ISO/IEC 14496-3, Table 1.19), or `None` if the layout is not supported.
+/// (ISO/IEC 14496-3:2001, Table 1.11), or `None` if the layout is not supported.
 fn predefined_elements(channels: &Channels) -> Option<&'static [Element]> {
     use Element::{Cpe, Lfe, Sce};
     use Position as P;
@@ -114,6 +117,15 @@ enum ElementLayout {
     /// Two-channel streams may be coded as 1x CPE (stereo) or 2x SCE (dual mono), so the element
     /// sequence is learned from the first valid frame.
     Learned,
+}
+
+/// The number of channels carried by a syntactic element.
+#[derive(Clone, Copy)]
+enum ElementWidth {
+    /// One channel (`ID_SCE` and `ID_LFE`).
+    Single,
+    /// Two channels (`ID_CPE`).
+    Pair,
 }
 
 /// Advanced Audio Coding (AAC) decoder.
@@ -215,9 +227,12 @@ impl AacDecoder {
 
     /// Checks the `idx`-th element of the current frame, whose first channel is the `first_ch`-th
     /// channel in bitstream order. Unseen elements are appended to learned layouts.
-    fn check_element(&mut self, idx: usize, first_ch: usize, is_pair: bool) -> Result<()> {
-        let width = if is_pair { 2 } else { 1 };
-        validate!(first_ch + width <= self.num_channels);
+    fn check_element(&mut self, idx: usize, first_ch: usize, width: ElementWidth) -> Result<()> {
+        let (is_pair, last_ch) = match width {
+            ElementWidth::Single => (false, first_ch),
+            ElementWidth::Pair => (true, first_ch + 1),
+        };
+        validate!(last_ch < self.num_channels);
 
         if let Some(elem) = self.elements.get(idx) {
             validate!(elem.is_pair == is_pair);
@@ -241,7 +256,7 @@ impl AacDecoder {
                 0 => {
                     // ID_SCE
                     let _tag = bs.read_bits_leq32(4)?;
-                    self.check_element(cur_elem, cur_ch, false)?;
+                    self.check_element(cur_elem, cur_ch, ElementWidth::Single)?;
                     self.elements[cur_elem].decode_ga_sce(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 1;
@@ -249,7 +264,7 @@ impl AacDecoder {
                 1 => {
                     // ID_CPE
                     let _tag = bs.read_bits_leq32(4)?;
-                    self.check_element(cur_elem, cur_ch, true)?;
+                    self.check_element(cur_elem, cur_ch, ElementWidth::Pair)?;
                     self.elements[cur_elem].decode_ga_cpe(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 2;
@@ -261,7 +276,7 @@ impl AacDecoder {
                 3 => {
                     // ID_LFE
                     let _tag = bs.read_bits_leq32(4)?;
-                    self.check_element(cur_elem, cur_ch, false)?;
+                    self.check_element(cur_elem, cur_ch, ElementWidth::Single)?;
                     self.elements[cur_elem].decode_ga_sce(bs, &mut self.lcg, self.asc.object_type)?;
                     cur_elem += 1;
                     cur_ch += 1;
