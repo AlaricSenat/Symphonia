@@ -140,6 +140,25 @@ impl ChannelPair {
                     else if self.ics0.is_noise(g, sfb) || self.ics1.is_noise(g, sfb) {
                         // Perceptual noise substitution, do not do joint-stereo decoding.
                         // Section 4.6.13.3
+                        let both_noise = self.ics0.is_noise(g, sfb) && self.ics1.is_noise(g, sfb);
+
+                        if both_noise && self.ms_used[g][sfb] {
+                            // If the band is noise in both channels, the mid-side mask selects
+                            // correlated noise instead: the right channel uses the random vector
+                            // of the left channel, scaled to its own noise energy. Noise scales
+                            // are never zero.
+                            //
+                            // The right channel has already drawn a vector of its own, so the
+                            // LCG advances as it does for uncorrelated noise.
+                            let scale = self.ics1.scales[g][sfb] / self.ics0.scales[g][sfb];
+
+                            let left = &self.ics0.coeffs[start..end];
+                            let right = &mut self.ics1.coeffs[start..end];
+
+                            for (l, r) in left.iter().zip(right) {
+                                *r = scale * l;
+                            }
+                        }
                     }
                     else if self.ms_used[g][sfb] {
                         // Mid-side stereo.

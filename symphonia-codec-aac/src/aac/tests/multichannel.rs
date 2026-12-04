@@ -16,6 +16,13 @@ const ID_CPE: u32 = 1;
 const ID_LFE: u32 = 3;
 const ID_END: u32 = 7;
 
+const GLOBAL_GAIN: u32 = 100;
+
+// Values of ms_mask_present (ISO/IEC 14496-3:2001, 4.6.8.1.2).
+const MS_MASK_NONE: u32 = 0;
+const MS_MASK_PER_BAND: u32 = 1;
+const MS_MASK_ALL: u32 = 2;
+
 struct ElementSpec {
     id: u32,
     speakers: &'static [Position],
@@ -85,11 +92,13 @@ fn put_element(
         w.put_bool(use_common_window);
         if use_common_window {
             put_ics_info(w, 8);
-            w.put(2, 2); // ms_mask_present = all bands (skipped for PNS bands per 4.6.13.3)
+            // Bands coded by PNS are never M/S decoded; ms_used correlates their noise instead
+            // if both channels are noise (4.6.13.3).
+            w.put(MS_MASK_ALL, 2);
         }
     }
     for &speaker in elem.speakers {
-        put_ics(w, active.contains(speaker), use_common_window);
+        put_ics(w, GLOBAL_GAIN, active.contains(speaker), use_common_window);
     }
 }
 
@@ -151,7 +160,9 @@ fn verify_multichannel_common_window_cpe() {
             }
         }
 
-        // All speakers active simultaneously with common_window = true.
+        // All speakers active simultaneously with common_window = true. The two channels of a
+        // pair are then both noise coded with ms_used set, so they must carry the same noise
+        // (4.6.13.3), while channels of different elements must not.
         let mut dec = new_decoder_asc(lc_asc(config)).unwrap();
         let all_active = all_speakers.iter().copied().fold(Position::empty(), |acc, p| acc | p);
         let mut w = BitWriter::default();
@@ -168,10 +179,21 @@ fn verify_multichannel_common_window_cpe() {
             );
             for &speaker_b in &all_speakers[i + 1..] {
                 let samples_b = dec.buf.plane_by_position(speaker_b).unwrap();
-                assert_ne!(
-                    samples_a, samples_b,
-                    "common_window config={config}, speakers {speaker_a:?} and {speaker_b:?} produced identical waveforms"
-                );
+                let same_pair = elements(config).iter().any(|elem| {
+                    elem.speakers.contains(&speaker_a) && elem.speakers.contains(&speaker_b)
+                });
+                if same_pair {
+                    assert!(
+                        samples_a == samples_b,
+                        "config={config}, pair {speaker_a:?}/{speaker_b:?}: uncorrelated noise"
+                    );
+                }
+                else {
+                    assert!(
+                        samples_a != samples_b,
+                        "config={config}, {speaker_a:?} and {speaker_b:?}: identical noise"
+                    );
+                }
             }
         }
     }
@@ -206,6 +228,76 @@ fn verify_multichannel_pns_uncorrelated() {
             }
         }
     }
+}
+
+#[test]
+fn verify_pns_correlation_follows_ms_used() {
+    // ms_mask_present, the ms_used flags that follow it, and whether the noise is correlated.
+    let cases: [(u32, &[bool], bool); 4] = [
+        (MS_MASK_NONE, &[], false),
+        (MS_MASK_PER_BAND, &[false; 8], false),
+        (MS_MASK_PER_BAND, &[true; 8], true),
+        (MS_MASK_ALL, &[], true),
+    ];
+
+    for (ms_mask_present, ms_used, correlated) in cases {
+        let mut dec = new_decoder_asc(lc_asc(2)).unwrap();
+        let mut w = BitWriter::default();
+        put_noise_cpe(&mut w, ms_mask_present, ms_used, [GLOBAL_GAIN; 2]);
+        decode(&mut dec, &finish(w)).unwrap();
+
+        let left = dec.buf.plane_by_position(Position::FRONT_LEFT).unwrap();
+        let right = dec.buf.plane_by_position(Position::FRONT_RIGHT).unwrap();
+        assert!(
+            energy(left) > 0.0 && energy(right) > 0.0,
+            "ms_mask_present={ms_mask_present}, ms_used={ms_used:?}: channels should be non-silent"
+        );
+        assert!(
+            (left == right) == correlated,
+            "ms_mask_present={ms_mask_present}, ms_used={ms_used:?}, want correlated={correlated}"
+        );
+    }
+}
+
+#[test]
+fn verify_correlated_pns_keeps_channel_noise_energy() {
+    // The right channel is coded 4 noise energy steps (6 dB) above the left channel, so it must
+    // carry the noise of the left channel at twice the amplitude.
+    let mut dec = new_decoder_asc(lc_asc(2)).unwrap();
+    let mut w = BitWriter::default();
+    put_noise_cpe(&mut w, MS_MASK_ALL, &[], [GLOBAL_GAIN, GLOBAL_GAIN + 4]);
+    decode(&mut dec, &finish(w)).unwrap();
+
+    let left = dec.buf.plane_by_position(Position::FRONT_LEFT).unwrap();
+    let right = dec.buf.plane_by_position(Position::FRONT_RIGHT).unwrap();
+    let peak = left.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(peak > 0.0, "the left channel should be non-silent");
+
+    for (i, (l, r)) in left.iter().zip(right).enumerate() {
+        assert!((r - 2.0 * l).abs() <= 1e-4 * peak, "sample {i}: left={l}, right={r}");
+    }
+}
+
+#[test]
+fn verify_correlated_pns_keeps_lcg_in_step() {
+    // The right channel of a correlated band still draws a random vector of its own, so that the
+    // LCG stays in step with decoders that generate independent noise for every band, such as
+    // ffmpeg. The noise that follows, here the left channel of the next frame, must therefore be
+    // the same whether the pair is correlated or not.
+    let decode_left = |ms_mask_present| {
+        let mut dec = new_decoder_asc(lc_asc(2)).unwrap();
+        let mut w = BitWriter::default();
+        put_noise_cpe(&mut w, ms_mask_present, &[], [GLOBAL_GAIN; 2]);
+        let packet = finish(w);
+        decode(&mut dec, &packet).unwrap();
+        decode(&mut dec, &packet).unwrap();
+        dec.buf.plane_by_position(Position::FRONT_LEFT).unwrap().to_vec()
+    };
+
+    assert!(
+        decode_left(MS_MASK_NONE) == decode_left(MS_MASK_ALL),
+        "correlated noise changed the noise that follows it"
+    );
 }
 
 #[test]
@@ -352,9 +444,10 @@ fn put_ics_info(w: &mut BitWriter, max_sfb: u32) {
 ///
 /// If `noise` is false, the channel is silent (`max_sfb = 0`, or a `ZERO_HCB` section when
 /// `common_window` is true). Otherwise, the first 8 scalefactor bands are coded by perceptual
-/// noise substitution (4.6.13), such that the channel carries a low frequency noise signal.
-fn put_ics(w: &mut BitWriter, noise: bool, common_window: bool) {
-    w.put(100, 8); // global_gain
+/// noise substitution (4.6.13), such that the channel carries a low frequency noise signal whose
+/// energy follows `global_gain`.
+fn put_ics(w: &mut BitWriter, global_gain: u32, noise: bool, common_window: bool) {
+    w.put(global_gain, 8);
     if !common_window {
         put_ics_info(w, if noise { 8 } else { 0 });
     }
@@ -377,6 +470,32 @@ fn put_ics(w: &mut BitWriter, noise: bool, common_window: bool) {
     w.put_bool(false); // pulse_data_present
     w.put_bool(false); // tns_data_present
     w.put_bool(false); // gain_control_data_present
+}
+
+/// Write a channel_pair_element() (Table 4.5) with a common window, in which both channels code
+/// their first 8 scalefactor bands by perceptual noise substitution.
+///
+/// `ms_used` holds the flags that follow an `ms_mask_present` of `MS_MASK_PER_BAND`, one per
+/// band, and is empty otherwise. `global_gains` sets the noise energy of the left and right
+/// channels.
+fn put_noise_cpe(
+    w: &mut BitWriter,
+    ms_mask_present: u32,
+    ms_used: &[bool],
+    global_gains: [u32; 2],
+) {
+    w.put(ID_CPE, 3);
+    w.put(0, 4); // element_instance_tag
+    w.put_bool(true); // common_window
+    put_ics_info(w, 8);
+    w.put(ms_mask_present, 2);
+    for &used in ms_used {
+        w.put_bool(used);
+    }
+    for global_gain in global_gains {
+        let (noise, common_window) = (true, true);
+        put_ics(w, global_gain, noise, common_window);
+    }
 }
 
 /// Write ID_END and return the raw_data_block().
